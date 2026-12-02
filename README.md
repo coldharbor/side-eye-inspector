@@ -36,11 +36,11 @@ One file, Python 3, standard library only.
 
 ```bash
 mkdir -p ~/.local/bin
-curl -o ~/.local/bin/side-eye https://raw.githubusercontent.com/<coldharbor>/side-eye-inspector/main/side-eye
+curl -o ~/.local/bin/side-eye https://raw.githubusercontent.com/coldharbor/side-eye-inspector/main/side-eye
 chmod +x ~/.local/bin/side-eye
 ```
 
-Replace `<your-coldharbor>` with the account the repository lives under.
+Replace `coldharbor` with the account the repository lives under.
 
 Optional helpers, each used only if present: `file`, `readelf` (binutils),
 `getcap` (libcap), `git`, and a package manager (`pacman`, `dpkg`, `rpm` or `apk`).
