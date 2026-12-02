@@ -1,0 +1,1163 @@
+#!/usr/bin/python3
+"""side-eye - a file risk inspector (v0.5)
+
+Before you open, run, move or delete a file: what is it really, where did it come
+from, and would that action set in motion something you did not intend?
+
+It states evidence, with its sources. It never says "safe".
+It never acts on the file: read-only, no execution, no sudo, no network.
+
+    side-eye <path> [<path> ...]          full report on each file
+    side-eye --dir <folder>               triage a folder: rank what deserves a look
+        --depth N                         how deep to walk (default 2)
+        --top N                           how many lines to print (default 15)
+        --all-dirs                        include dot-directories (default: skipped)
+        --expect <hash>                   compare against a hash you supply
+                                          (sha256, or sha1/md5 by their length)
+        --json                            machine-readable output instead of text
+        --quiet                           print nothing, report in the exit status
+        --color / --no-color              force colour on/off (default: on a terminal,
+                                          off when the output is piped)
+
+Exit status: 0 nothing flagged . 1 something flagged . 2 usage error .
+3 the file does not hash to the value you supplied.
+"""
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat as st
+import subprocess
+import sys
+import time
+import unicodedata
+
+TIMEOUT = 5
+HOME = os.path.realpath(os.path.expanduser("~"))
+PATH_DIRS = [os.path.realpath(d) for d in os.environ.get("PATH", "").split(os.pathsep) if d]
+SYSTEM_BINDIRS = ("/usr/bin", "/bin", "/usr/local/bin", "/usr/sbin", "/sbin")
+
+BIDI = [(0x202A, 0x202E), (0x2066, 0x2069)]
+INVISIBLE = {0x200B, 0x200C, 0x200D, 0x200E, 0x200F, 0xFEFF, 0x00AD}
+SCRIPTS = ("LATIN", "CYRILLIC", "GREEK", "ARABIC", "HEBREW", "ARMENIAN", "CHEROKEE")
+SENSITIVE_ABS = ("/etc", "/boot", "/usr/lib/systemd", "/usr/lib/modules")
+SENSITIVE_FRAGMENTS = (".config/autostart", ".config/systemd", ".ssh", ".bashrc",
+                       ".zshrc", ".profile", ".config/fish", ".config/hypr",
+                       ".config/lmstudio", ".lmstudio", ".config/Code")
+
+# extension -> (what it claims, the word that must appear in the real type)
+CLAIMS = {
+    "pdf": ("PDF document", "PDF"), "png": ("PNG image", "PNG"),
+    "jpg": ("JPEG image", "JPEG"), "jpeg": ("JPEG image", "JPEG"),
+    "gif": ("GIF image", "GIF"), "txt": ("text file", "text"),
+    "sh": ("shell script", "script"), "zip": ("Zip archive", "Zip"),
+    "gz": ("gzip archive", "gzip"), "mp3": ("MP3 audio", "MP3"),
+    "mp4": ("MP4 video", "ISO Media"), "docx": ("Word document", "Zip"),
+    "xlsx": ("Excel workbook", "Zip"),
+    # more than one accepted type string: file(1) and this tool's own magic sniff
+    # name the same format differently, and a false MISMATCH is exactly the
+    # failure this tool exists to avoid
+    "appimage": ("an AppImage", ("ELF",)),
+    "deb": ("a Debian package", ("ar archive", "Debian binary package")),
+}
+
+# (magic, description, mime) - used only when file(1) is absent
+MAGIC = [
+    (b"\x89PNG\r\n\x1a\n", "PNG image data", "image/png"),
+    (b"\xff\xd8\xff", "JPEG image data", "image/jpeg"),
+    (b"GIF87a", "GIF image data", "image/gif"),
+    (b"GIF89a", "GIF image data", "image/gif"),
+    (b"%PDF-", "PDF document", "application/pdf"),
+    (b"PK\x03\x04", "Zip archive data", "application/zip"),
+    (b"\x1f\x8b", "gzip compressed data", "application/gzip"),
+    (b"BZh", "bzip2 compressed data", "application/x-bzip2"),
+    (b"\xfd7zXZ\x00", "XZ compressed data", "application/x-xz"),
+    (b"OggS", "Ogg data", "application/ogg"),
+    (b"\x00\x00\x00\x18ftyp", "ISO Media (MP4)", "video/mp4"),
+    (b"MZ", "PE executable (Windows)", "application/x-dosexec"),
+    (b"!<arch>", "current ar archive", "application/x-archive"),
+]
+
+
+def _claim_for(ext):
+    """The extension's claim, and every type string that would satisfy it."""
+    if ext in CLAIMS:
+        claim, must = CLAIMS[ext]
+        return claim, tuple(must) if isinstance(must, (tuple, list)) else (must,)
+    return ("a .%s file" % ext if ext else None), ()
+
+
+def run(cmd):
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=TIMEOUT)
+        return ((p.stdout or "") + (p.stderr or "")).strip(), p.returncode
+    except (OSError, subprocess.SubprocessError):
+        return "", 127
+
+
+def head(path, n=4096):
+    try:
+        with open(path, "rb") as fh:
+            return fh.read(n)
+    except OSError:
+        return None
+
+
+def human_size(n):
+    if n is None:
+        return "unknown"
+    units = ("B", "KB", "MB", "GB", "TB")
+    v, i = float(n), 0
+    while v >= 1024 and i < len(units) - 1:
+        v /= 1024.0
+        i += 1
+    if i == 0:
+        return "%d bytes" % n
+    return "%.1f %s (%d bytes)" % (v, units[i], n)
+
+
+def file_hash(path, algo="sha256"):
+    """Stream the file through a hash. Read-only: the bytes are opened and read,
+    the file is never executed, and nothing is written anywhere."""
+    try:
+        h = hashlib.new(algo)
+    except (ValueError, TypeError):
+        return None, "unsupported algorithm %s" % algo
+    try:
+        with open(path, "rb") as fh:
+            while True:
+                chunk = fh.read(256 * 1024)
+                if not chunk:
+                    break
+                h.update(chunk)
+    except OSError as exc:
+        return None, (exc.strerror or "unreadable")
+    return h.hexdigest(), None
+
+
+def parse_expect(text):
+    """Read a published checksum in whatever shape it was pasted - bare, alongside a
+    filename, or prefixed `sha256:`. The algorithm is inferred from the length of the
+    hex run; anything unrecognisable is refused rather than guessed at."""
+    if not text:
+        return None, None
+    for tok in re.findall(r"[0-9a-fA-F]{32,64}", text):
+        algo = {64: "sha256", 40: "sha1", 32: "md5"}.get(len(tok))
+        if algo:
+            return algo, tok.lower()
+    return None, None
+
+
+# ---------------------------------------------------------------- A. identity
+
+def _elf_label(raw):
+    if len(raw) < 20:
+        return "ELF file"
+    bits = {1: "32-bit", 2: "64-bit"}.get(raw[4], "unknown-width")
+    etype = {1: "relocatable object", 2: "executable", 3: "shared object / PIE",
+             4: "core dump"}.get(int.from_bytes(raw[16:18], "little"), "ELF file")
+    return "ELF %s %s" % (bits, etype)
+
+
+def _sniff(raw):
+    if raw is None:
+        return "unknown", "unknown", "-"
+    for sig, desc, mime in MAGIC:
+        if raw.startswith(sig):
+            return desc, mime, "magic bytes"
+    if raw[:4] == b"\x7fELF":
+        return _elf_label(raw), "application/x-executable", "magic bytes"
+    if raw[:2] == b"#!":
+        return "script text (shebang)", "text/x-script", "magic bytes"
+    sample = raw[:1024]
+    try:
+        sample.decode("ascii")
+        return "ASCII text", "text/plain", "magic bytes"
+    except UnicodeDecodeError:
+        try:
+            sample.decode("utf-8")
+            return "UTF-8 text", "text/plain; charset=utf-8", "magic bytes"
+        except UnicodeDecodeError:
+            return "data (no known signature)", "application/octet-stream", "magic bytes"
+
+
+def identify(path, is_link):
+    """Return (description, mime, source). Never invents a type."""
+    if shutil.which("file"):
+        short, rc1 = run(["file", "-b", path])
+        mime, _ = run(["file", "-b", "--mime-type", path])
+        if rc1 == 0 and short:
+            return short.splitlines()[0].strip(), (mime.strip() or "unknown"), "file"
+    if is_link:
+        return "unknown (symlink; see target)", "unknown", "-"
+    desc, mime, src = _sniff(head(path))
+    return desc, mime, src
+
+
+def is_elf(path):
+    raw = head(path, 4)
+    return bool(raw and raw[:4] == b"\x7fELF")
+
+
+def shebang(path):
+    raw = head(path, 200)
+    if not raw or raw[:2] != b"#!":
+        return None
+    return raw.split(b"\n", 1)[0].decode("utf-8", "replace").strip()
+
+
+# --------------------------------------------------------------- B. execution
+
+def mode_bits(path):
+    try:
+        m = os.lstat(path).st_mode
+    except OSError:
+        return None, False, False, False
+    return (st.filemode(m),
+            bool(m & (st.S_IXUSR | st.S_IXGRP | st.S_IXOTH)),
+            bool(m & st.S_ISUID), bool(m & st.S_ISGID))
+
+
+def capabilities(path):
+    if not shutil.which("getcap"):
+        return None
+    out, rc = run(["getcap", path])
+    return out if (rc == 0 and out) else None
+
+
+def desktop_exec(path, short_type):
+    if "desktop" not in (short_type or "").lower():
+        return None
+    raw = head(path, 20000)
+    if not raw:
+        return None
+    m = re.search(r"^\s*Exec\s*=\s*(.+)$", raw.decode("utf-8", "replace"), re.M)
+    return m.group(1).strip() if m else None
+
+
+# -------------------------------------------------------------- C. provenance
+
+def xattr_origin(path):
+    try:
+        keys = os.listxattr(path)
+    except OSError:
+        return None
+    for k in ("user.xdg.origin.url", "user.xdg.referrer.url"):
+        if k in keys:
+            try:
+                return "%s  [%s]" % (os.getxattr(path, k).decode("utf-8", "replace"), k)
+            except OSError:
+                pass
+    return None
+
+
+def package_owner(path):
+    real = os.path.realpath(path)
+    for tool, args in (("pacman", ["-Qo"]), ("dpkg", ["-S"]), ("rpm", ["-qf"])):
+        if shutil.which(tool):
+            out, rc = run([tool] + args + [real])
+            if rc == 0 and out:
+                return out.splitlines()[0].strip(), tool
+            return "not owned by any package", tool
+    if shutil.which("apk"):
+        out, rc = run(["apk", "info", "--who-owns", real])
+        if rc == 0 and out:
+            return out.splitlines()[0].strip(), "apk"
+        return "not owned by any package", "apk"
+    return "unknown (no package tool found)", "-"
+
+
+# ------------------------------------------------------------------- D. reach
+
+def needed_libs(path):
+    if not is_elf(path):
+        return None
+    # readelf, deliberately not ldd: ldd can execute the file it is handed.
+    out, _ = run(["readelf", "-d", path])
+    libs = re.findall(r"\(NEEDED\)\s+Shared library: \[([^\]]+)\]", out)
+    return libs or None
+
+
+def embedded(path):
+    raw = head(path, 2_000_000)
+    if not raw:
+        return None, None
+    txt = raw.decode("latin-1", "replace")
+    urls = sorted(set(re.findall(
+        r"https?://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]{6,120}", txt)))[:5]
+    shells = sorted(set(re.findall(
+        r"/(?:bin|usr/bin)/(?:sh|bash|zsh|dash|python[0-9.]*|perl)\b", txt)))[:5]
+    return urls or None, shells or None
+
+
+# ------------------------------------------------------- E/F. path and names
+
+def link_chain(path):
+    chain, seen, cur = [], set(), os.path.abspath(path)
+    while os.path.islink(cur) and cur not in seen and len(chain) < 12:
+        seen.add(cur)
+        tgt = os.readlink(cur)
+        chain.append((cur, tgt))
+        cur = os.path.normpath(os.path.join(os.path.dirname(cur), tgt))
+    return chain, cur
+
+
+def invisible_name_codes(name):
+    hits = []
+    for ch in name:
+        o = ord(ch)
+        if any(lo <= o <= hi for lo, hi in BIDI) or o in INVISIBLE:
+            hits.append("U+%04X" % o)
+    return hits
+
+
+def mixed_scripts(name):
+    fams = set()
+    for ch in name:
+        if not ch.isalpha():
+            continue
+        try:
+            nm = unicodedata.name(ch)
+        except ValueError:
+            continue
+        for fam in SCRIPTS:
+            if fam in nm:
+                fams.add(fam)
+    return sorted(fams) if len(fams) > 1 else []
+
+
+def name_oddities(name):
+    odd = []
+    if len(name) > 3 and name[-1] in " .":
+        odd.append("ends with a %s" % ("space" if name[-1] == " " else "dot"))
+    if re.search(r"\.(pdf|docx?|jpe?g|png|txt|mp[34]|xlsx?)\.(sh|exe|bin|run|py|pl)$",
+                 name, re.I):
+        odd.append("double extension")
+    return odd
+
+
+def location_note(path):
+    rp = os.path.realpath(path)
+    for d in SENSITIVE_ABS:
+        if rp == d or rp.startswith(d + "/"):
+            return "system location: %s" % d
+    for frag in SENSITIVE_FRAGMENTS:
+        if frag in rp:
+            return "configuration the machine acts on: %s" % frag
+    return None
+
+
+def shadowed_by(name, path):
+    d = os.path.dirname(os.path.realpath(path))
+    if d not in PATH_DIRS or d in SYSTEM_BINDIRS:
+        return None
+    for sd in SYSTEM_BINDIRS:
+        cand = os.path.join(sd, name)
+        if os.path.exists(cand):
+            return cand
+    return None
+
+
+# ------------------------------------------------------------------ the report
+
+# --------------------------------------------------------------- colour (optional)
+
+COLOR = False  # decided in main: a terminal gets colour, a pipe does not
+
+
+def set_color(on):
+    global COLOR
+    COLOR = bool(on)
+
+
+def _auto_color():
+    if os.environ.get("NO_COLOR"):
+        return False
+    try:
+        return sys.stdout.isatty()
+    except Exception:
+        return False
+
+
+def _c(code, s):
+    return "\033[%sm%s\033[0m" % (code, s) if COLOR else s
+
+
+def blue(s):
+    return _c("34", s)
+
+
+def red(s):
+    return _c("31", s)
+
+
+# the findings worth a colour of their own - the ones that mean "look at this one
+# yourself". Everything else is evidence and stays plain.
+ALERT_PREFIXES = (
+    "filename carries U+", "setuid or setgid", "extension says",
+    "inside a git checkout but untracked", "symlink leaves your home",
+    "broken symlink", "in a $PATH directory", "cannot be read",
+)
+
+
+def is_alert(text):
+    return any(text.startswith(p) for p in ALERT_PREFIXES)
+
+
+class Row(str):
+    """A formatted line that also carries its own parts.
+
+    --json needs the same evidence the text shows, structured. Carrying the parts
+    on the string keeps one source of truth: a row added to the report appears in
+    the JSON without a second code path to forget to update.
+    """
+
+    def __new__(cls, text, parts):
+        obj = str.__new__(cls, text)
+        obj.parts = parts
+        return obj
+
+
+def row(label, value, source=None, alert=False):
+    pad = " " * max(1, 17 - len(label))
+    text = "  %s%s %s%s" % (red(label) if alert else label, pad, value,
+                            ("   [%s]" % source) if source else "")
+    return Row(text, {"label": label, "value": value, "source": source,
+                      "alert": bool(alert)})
+
+
+def _wrap(text, width=76):
+    words, line, out = text.split(), "", []
+    for w in words:
+        if len(line) + len(w) + 1 > width:
+            out.append(line); line = w
+        else:
+            line = (line + " " + w).strip()
+    if line:
+        out.append(line)
+    return out
+
+
+NOT_SAFE = "Nothing here can tell you it is safe - only what is observable about it."
+NOT_SAFE_DIR = ("Nothing here can tell you any of these is safe - only what is observable "
+                "about them, and only what was checked.")
+VERSION = "0.5"
+
+# A finding says what was observed. This table says what follows from it - the
+# action half of the tool, and the only place advice is allowed to come from.
+# Ordered: the first match wins, so the specific case sits above the general one.
+# Nothing here may grade a file, and nothing here may recommend running one.
+ADVICE = (
+    ("HASH MISMATCH",
+     "Do not run it. The bytes are not the ones that hash belongs to - the download "
+     "was damaged, or it is not the file you think. Fetch it again from the source and "
+     "compare once more."),
+    ("filename carries U+",
+     "The name a file list shows is not necessarily the name on disk. Rename it, or "
+     "look at it with ls -b, before you open, move or send it."),
+    ("setuid or setgid",
+     "Nothing you downloaded needs this. Do not run it - and if a package you trust "
+     "did not install it, find out what did."),
+    ("extension says",
+     "Compare it with the page you downloaded from before opening it. A file whose "
+     "contents are a program does not open - it runs."),
+    ("inside a git checkout but untracked",
+     "It did not arrive with the repository. Find out what wrote it before you commit "
+     "or run anything in that tree."),
+    ("symlink leaves your home",
+     "Opening the link reads its target, wherever that is. Decide about the target, "
+     "not the link."),
+    ("broken symlink",
+     "The target is gone, so the link now carries no evidence of what it pointed at."),
+    ("in a $PATH directory",
+     "A file here runs when you type its name. Compare it with the installed one "
+     "(which -a NAME) before your next command."),
+    ("cannot be read",
+     "Nothing was inspected. That is a permission wall or a device, not a file you can "
+     "judge from here."),
+    ("ELF binary",
+     "It is a program, and nothing above says what it does. Run it only if you know "
+     "where it came from."),
+    ("executable with a shebang",
+     "It is a script that is ready to run. Read it in a text editor first - the "
+     "interpreter on that first line is what will execute it."),
+    ("execute bit set",
+     "It can be run. Whether it should be is a separate question from whether it can."),
+    ("not owned by any package",
+     "Your system did not install it, so no update will replace it. That is normal for "
+     "a download and for anything you built yourself."),
+    ("recorded origin",
+     "That address is what the downloader recorded - a claim about where the file came "
+     "from, not about what is inside it."),
+    ("filename mixes alphabets",
+     "Mixing alphabets is how one name is made to read as another. Check it against "
+     "the name you were expecting."),
+    ("filename ends with",
+     "A name like that is how a file is made to look like a different kind of file."),
+    ("filename double extension",
+     "A name like that is how a file is made to look like a different kind of file."),
+    ("system location",
+     "Changing or removing this affects the machine, not just a file."),
+    ("configuration the machine acts on",
+     "Changing or removing this affects the machine, not just a file."),
+    ("capabilities",
+     "It carries capabilities: it can do things the permission bits do not show."),
+    ("desktop Exec=",
+     "Its .desktop file names a command, so opening it from a menu runs that command."),
+    ("embedded URLs",
+     "An address in the bytes is a string, not a behaviour - build references and "
+     "documentation links look exactly the same."),
+)
+
+
+def next_steps(reasons):
+    """The actions that follow from these findings, in the table's own order.
+
+    Ordered by the table rather than by the accidents of discovery, so the line
+    that matters prints first. "The execute bit is set" is the weakest form of a
+    runnable file and is dropped when a stronger one (a program, a script) has
+    already been named. An empty list is a real answer: nothing called for action.
+    """
+    hits = set()
+    for prefix, _advice in ADVICE:
+        if any(prefix in reason for reason in reasons):
+            hits.add(prefix)
+    specific_exec = "ELF binary" in hits or "executable with a shebang" in hits
+    out = []
+    for prefix, advice in ADVICE:
+        if prefix not in hits:
+            continue
+        if prefix == "execute bit set" and specific_exec:
+            continue
+        if advice not in out:
+            out.append(advice)
+    return out
+
+
+def inspect(path, expect=None):
+    lines, flags = [], []
+    p = os.path.expanduser(path)
+    if not os.path.lexists(p):
+        lines = [row("path", p), row("exists", "no", "lexists")]
+        return (lines, [ln.parts for ln in lines],
+                ["There is nothing at that path."], NOT_SAFE)
+
+    is_link = os.path.islink(p)
+    chain, final = link_chain(p)
+    short, mime, type_src = identify(p, is_link)
+    mode, is_exec, suid, sgid = mode_bits(p)
+    sb = shebang(p)
+    origin = xattr_origin(p)
+    owner, owner_tool = package_owner(p)
+    libs = needed_libs(p)
+    caps = capabilities(p)
+    dexe = desktop_exec(p, short)
+    fname = os.path.basename(p)
+    inv = invisible_name_codes(fname)
+    mixed = mixed_scripts(fname)
+    odd = name_oddities(fname)
+    loc = location_note(p)
+    shadow = shadowed_by(fname, p)
+    # scan real files only - never reach through a symlink behind your back
+    urls = shells = None
+    if not is_link and os.path.isfile(p) and (is_elf(p) or is_exec):
+        urls, shells = embedded(p)
+
+    ext = os.path.splitext(fname)[1].lower().lstrip(".")
+    claimed, musts = _claim_for(ext)
+
+    lines.append(row("claims", claimed if ext else "no extension at all"))
+    lines.append(row("actually", short, type_src))
+    lines.append(row("mime", mime, type_src))
+
+    # "is this the right file" is a question a hash can actually answer, unlike
+    # "is it safe". Computed here and nowhere else: the folder triage stays cheap.
+    fsize = None
+    try:
+        fsize = os.lstat(p).st_size
+    except OSError:
+        fsize = None
+    digest = None
+    if is_link:
+        lines.append(row("size", "not followed (symlink)", "-"))
+        lines.append(row("sha256", "not computed (symlink)", "-"))
+    elif not os.path.isfile(p):
+        lines.append(row("size", "not a regular file", "lstat"))
+        lines.append(row("sha256", "not computed (not a regular file)", "lstat"))
+    else:
+        lines.append(row("size", human_size(fsize), "lstat"))
+        digest, herr = file_hash(p)
+        if digest:
+            lines.append(row("sha256", digest, "computed"))
+        else:
+            lines.append(row("sha256", "could not be read (%s)" % herr, "read"))
+
+    if expect and digest is not None:
+        want_algo, want_hex = expect
+        if want_algo == "sha256":
+            got_hex, got_err = digest, None
+        else:
+            got_hex, got_err = file_hash(p, want_algo)
+        if got_hex is None:
+            lines.append(row("verify", "could not compute %s (%s)"
+                             % (want_algo, got_err or "error"), "--expect"))
+        else:
+            lines.append(row("expected", want_hex, "you supplied it (%s)" % want_algo))
+            if got_hex == want_hex:
+                lines.append(row("verify", "the bytes hash to the value you supplied", "--expect"))
+                flags.append("Match: the file hashes to the value you supplied, so it is the "
+                             "bytes that hash describes - the download is intact and it is the "
+                             "file that hash was published for. A statement about the bytes, "
+                             "not about what they do.")
+            else:
+                lines.append(row("verify", "MISMATCH - the bytes do not hash to that value",
+                                 "--expect", alert=True))
+                flags.insert(0, "Mismatch: the bytes do not hash to the value you supplied, so "
+                                "this is not the file that hash belongs to - the download was "
+                                "damaged, or it is a different file. Do not run it.")
+
+    lines.append(row("execute bit", "YES" if is_exec else "no"))
+    lines.append(row("mode", mode or "unknown", "lstat"))
+    lines.append(row("shebang", sb if sb else "none"))
+    lines.append(row("origin", origin if origin else "no origin recorded", "xattr"))
+    lines.append(row("owner package", owner, owner_tool))
+    if libs:
+        lines.append(row("links against", ", ".join(libs[:6]), "readelf -d"))
+    if caps:
+        lines.append(row("capabilities", caps, "getcap"))
+    if dexe:
+        lines.append(row("desktop Exec=", dexe, "the payload"))
+        flags.append("Its .desktop file names a command to run: %s" % dexe)
+    if suid or sgid:
+        bits = " and ".join((["setuid"] if suid else []) + (["setgid"] if sgid else []))
+        lines.append(row("special bits", bits, "lstat", alert=True))
+        flags.append("It carries %s - if it is run, it runs with elevated rights." % bits)
+    if shadow:
+        lines.append(row("in $PATH", "yes - would shadow %s" % shadow, "PATH scan"))
+        flags.append("It sits in a PATH directory and would take precedence over the "
+                     "installed %s." % shadow)
+    if loc:
+        lines.append(row("location", loc))
+        flags.append("It lives somewhere the machine acts on, so editing or removing it "
+                     "matters more than the file itself.")
+    if inv:
+        lines.append(row("filename", "contains " + ", ".join(inv) +
+                         " (bidi/invisible - the displayed name can differ from the real one)",
+                         alert=True))
+        flags.append("The filename contains invisible or direction-changing characters "
+                     "(%s), so what a file list shows you may not be the real name."
+                     % ", ".join(inv))
+    if mixed:
+        lines.append(row("filename scripts", "mixed: " + ", ".join(mixed), "unicode"))
+        flags.append("The filename mixes alphabets (%s) - a common way to make one name "
+                     "read as another." % ", ".join(mixed))
+    for o in odd:
+        lines.append(row("filename oddity", o))
+        flags.append("The filename %s." % o)
+    if chain:
+        lines.append(row("symlink", " -> ".join("%s -> %s" % (os.path.basename(c), t)
+                                               for c, t in chain), "readlink"))
+        lines.append(row("points at", final))
+        if not os.path.exists(final):
+            lines.append(row("target exists", "NO - broken link"))
+            flags.append("It is a symlink whose target does not exist.")
+        elif not os.path.realpath(final).startswith(HOME + os.sep):
+            lines.append(row("leaves home", "yes - resolves to %s" % os.path.realpath(final)))
+            flags.append("It resolves outside your home directory, to %s."
+                         % os.path.realpath(final))
+    else:
+        lines.append(row("path", os.path.realpath(p)))
+    if urls:
+        lines.append(row("embedded URLs", ", ".join(urls[:3]), "byte scan"))
+        flags.append("Its bytes contain at least one address (%s). That is a string found "
+                     "in the file, not evidence that it contacts anything: build "
+                     "references and documentation links look exactly the same." % urls[0])
+    if shells:
+        lines.append(row("wants a shell", ", ".join(shells), "byte scan"))
+
+    type_known = short != "unknown" and not short.startswith("unknown")
+    if type_known and musts and not any(m.lower() in short.lower() for m in musts):
+        lines.append(row("MISMATCH", "extension and contents disagree", "file", alert=True))
+        flags.insert(0, "The extension says %s. The contents are %s." % (claimed, short))
+        closing = NOT_SAFE
+    elif not type_known:
+        lines.append(row("type", "could not be determined - no signature matched"))
+        flags.append("Its type could not be determined, so nothing is claimed about it "
+                     "either way.")
+        closing = NOT_SAFE
+    elif flags:
+        closing = NOT_SAFE
+    else:
+        flags = ["Nothing stands out in the checks above."]
+        closing = ("Nothing in this report looks wrong. " + NOT_SAFE)
+    return lines, [ln.parts for ln in lines], flags, closing
+
+
+# ------------------------------------------------------ batch triage (v0.3)
+
+FLOOR = 10  # a candidate below this is counted, not listed
+PKG_CAP = 30  # how many ranked files get a package-manager lookup
+
+
+def score_candidate(path):
+    """Cheap checks only: enough to rank, not a report. Returns (score, reasons).
+
+    Everything here is a local read - lstat, a 4 KB head, xattrs, name
+    inspection. It deliberately does NOT call file(1), readelf or pacman per
+    file: a folder of a thousand files would take minutes, and a ranking does
+    not need that precision. The full report on any line is one command away.
+    """
+    score, why = 0, []
+    try:
+        lst = os.lstat(path)
+    except OSError:
+        return 0, []
+    fname = os.path.basename(path)
+    is_link = st.S_ISLNK(lst.st_mode)
+    is_reg = st.S_ISREG(lst.st_mode)
+    is_exec = bool(lst.st_mode & (st.S_IXUSR | st.S_IXGRP | st.S_IXOTH))
+    suid = bool(lst.st_mode & (st.S_ISUID | st.S_ISGID))
+
+    inv = invisible_name_codes(fname)
+    if inv:
+        score += 60
+        why.append("filename carries %s - the displayed name can differ from the real one"
+                   % ", ".join(inv))
+    mixed = mixed_scripts(fname)
+    if mixed:
+        score += 25
+        why.append("filename mixes alphabets (%s)" % ", ".join(mixed))
+    for o in name_oddities(fname):
+        score += 20
+        why.append("filename %s" % o)
+
+    if suid:
+        score += 45
+        why.append("setuid or setgid bit set - runs with elevated rights if run")
+
+    if is_reg:
+        if is_elf(path):
+            score += 30
+            why.append("ELF binary")
+        sb = shebang(path)
+        if is_exec and sb:
+            score += 40
+            why.append("executable with a shebang: %s" % sb[:60])
+        elif is_exec:
+            score += 10
+            why.append("execute bit set")
+        # signature-grade mismatch only: the text fallback would cry wolf on a .sh
+        raw = head(path, 4096)
+        desc, mime, src = _sniff(raw)
+        ext = os.path.splitext(fname)[1].lower().lstrip(".")
+        claimed, musts = _claim_for(ext)
+        crude = desc in ("ASCII text", "UTF-8 text", "data (no known signature)", "unknown")
+        if musts and src == "magic bytes" and not crude and not any(
+                m.lower() in desc.lower() for m in musts):
+            score += 35
+            why.append("extension says %s, contents are %s" % (claimed, desc))
+    elif is_link:
+        chain, final = link_chain(path)
+        if not os.path.exists(final):
+            score += 15
+            why.append("broken symlink -> %s" % final)
+        elif not os.path.realpath(final).startswith(HOME + os.sep):
+            score += 20
+            why.append("symlink leaves your home directory -> %s" % os.path.realpath(final))
+    elif not os.access(path, os.R_OK):
+        score += 15
+        why.append("cannot be read")
+
+    origin = xattr_origin(path)
+    if origin:
+        score += 15
+        why.append("recorded origin: %s" % origin.split("  [")[0])
+
+    shadow = shadowed_by(fname, path)
+    if shadow:
+        score += 50
+        why.append("in a $PATH directory - would take precedence over %s" % shadow)
+
+    loc = location_note(path)
+    if loc:
+        score += 10
+        why.append(loc)
+
+    age = time.time() - lst.st_mtime
+    if age < 7 * 86400:
+        score += 5
+        why.append("arrived in the last week")
+
+    return score, why
+
+
+def ownership_note(path):
+    """Who owns this file? One subprocess, so it is only asked about files that
+    already rank. A missing package tool says nothing rather than guessing."""
+    owner, tool = package_owner(path)
+    if owner.startswith("not owned"):
+        return 20, ("not owned by any package (%s) - not something your system "
+                    "installed" % tool)
+    if owner.startswith("unknown"):
+        return 0, None
+    return 0, "owned by package: %s" % owner
+
+
+def git_note(path):
+    """Is this file part of the git checkout it sits in? One subprocess, only for
+    files that already rank. Three outcomes, and they mean different things:
+    the repo tracks it (it arrived with the code), git ignores it (a build
+    product or generated file), or it is neither - untracked and unnoticed,
+    which is the one worth looking at in a checkout."""
+    d = os.path.dirname(os.path.abspath(path))
+    if not shutil.which("git"):
+        return 0, None
+    out, rc = run(["git", "-C", d, "ls-files", "--error-unmatch", os.path.basename(path)])
+    if rc == 0:
+        return 0, "tracked by the git checkout it sits in"
+    ig, rc2 = run(["git", "-C", d, "check-ignore", "-q", os.path.basename(path)])
+    if rc2 == 0:
+        return 0, "ignored by git - a build product or generated file"
+    tree, rc3 = run(["git", "-C", d, "rev-parse", "--is-inside-work-tree"])
+    if rc3 == 0 and tree.strip() == "true":
+        return 25, ("inside a git checkout but untracked and not ignored - it did "
+                    "not arrive with the repository")
+    return 0, None
+
+
+def file_evidence(path, rows):
+    """The findings behind a full report, in the ranker's own vocabulary.
+
+    The ranker already names the cheap signals, so its reasons are reused rather
+    than re-derived; the three signals only the full report looks for are appended
+    in the same shape. One vocabulary means the advice on a single file and the
+    advice inside a folder triage cannot drift apart.
+    """
+    try:
+        _score, reasons = score_candidate(path)
+    except Exception:
+        reasons = []
+    reasons = list(reasons)
+    for r in rows:
+        if r["label"] in ("capabilities", "desktop Exec=", "embedded URLs"):
+            reasons.append("%s %s" % (r["label"], r["value"]))
+        elif r["label"] == "owner package" and str(r["value"]).startswith("not owned"):
+            reasons.append("not owned by any package")
+        elif r["label"] == "verify" and str(r["value"]).startswith("MISMATCH"):
+            reasons.append("HASH MISMATCH - the bytes do not hash to the value supplied")
+    return reasons
+
+
+def triage(root, depth=2, top=15, all_dirs=False, as_json=False, quiet=False):
+    t0 = time.time()
+    seen = skipped_dot = unreadable = 0
+    cands = []
+    root_depth = os.path.abspath(root).count(os.sep)
+    for dirpath, dirnames, filenames in os.walk(root):
+        level = os.path.abspath(dirpath).count(os.sep) - root_depth
+        if level >= depth:
+            dirnames[:] = []
+        if not all_dirs:
+            keep = []
+            for name in dirnames:
+                if name.startswith("."):
+                    skipped_dot += 1
+                else:
+                    keep.append(name)
+            dirnames[:] = keep
+        if not os.access(dirpath, os.R_OK):
+            unreadable += 1
+            continue
+        for name in filenames:
+            p = os.path.join(dirpath, name)
+            seen += 1
+            try:
+                sc, why = score_candidate(p)
+            except Exception:
+                continue
+            if sc >= FLOOR:
+                try:
+                    mt = os.lstat(p).st_mtime
+                except OSError:
+                    mt = 0
+                cands.append((sc, mt, p, why))
+
+    cands.sort(key=lambda c: (-c[0], -c[1]))
+
+    # Second pass, bounded on purpose: a package lookup is a subprocess, so only
+    # files that already rank - and are runnable - are asked about. A binary
+    # nothing owns is a file he brought home himself; one that a package owns is
+    # replaceable and installed.
+    capped = False
+    checked = 0
+    for idx, (sc, mt, p, why) in enumerate(cands):
+        if sc < FLOOR:
+            break
+        if checked >= PKG_CAP:
+            capped = True
+            break
+        try:
+            lst = os.lstat(p)
+            if not st.S_ISREG(lst.st_mode):
+                continue
+            is_exec = bool(lst.st_mode & (st.S_IXUSR | st.S_IXGRP | st.S_IXOTH))
+            if not (is_elf(p) or (is_exec and shebang(p))):
+                continue
+        except OSError:
+            continue
+        checked += 1
+        extra = []
+        try:
+            add, note = ownership_note(p)
+        except Exception:
+            add, note = 0, None
+        if add:
+            sc += add
+        if note:
+            extra.append(note)
+        try:
+            gadd, gnote = git_note(p)
+        except Exception:
+            gadd, gnote = 0, None
+        if gadd:
+            sc += gadd
+        if gnote:
+            extra.append(gnote)
+        if sc != cands[idx][0] or extra:
+            cands[idx] = (sc, mt, p, why + extra)
+    # group by score AND reasons, so identical entries land next to each other
+    cands.sort(key=lambda c: (-c[0], tuple(c[3]), -c[1]))
+
+    # group by identical score AND identical reasons, so look-alikes print once.
+    # Both the text and the JSON are built from this one grouping.
+    groups, printed, idx = [], 0, 0
+    while idx < len(cands) and printed < top:
+        sc, _mt, p, why = cands[idx]
+        key = (sc, tuple(why))
+        members = []
+        while idx < len(cands) and (cands[idx][0], tuple(cands[idx][3])) == key:
+            members.append(cands[idx][2])
+            idx += 1
+        groups.append((sc, members, why, next_steps(why)))
+        printed += len(members)
+
+    result = {
+        "tool": "side-eye", "version": VERSION, "mode": "dir",
+        "dir": root, "depth": depth, "all_dirs": all_dirs,
+        "checked": seen, "surfaced": len(cands), "not_shown": len(cands) - printed,
+        "dot_directories_not_inspected": skipped_dot,
+        "directories_unreadable": unreadable,
+        "package_check_capped": capped, "package_cap": PKG_CAP,
+        "seconds": round(time.time() - t0, 2),
+        "entries": [{"score": sc, "paths": ms, "reasons": why, "advice": adv}
+                    for sc, ms, why, adv in groups],
+        "closing": NOT_SAFE_DIR,
+    }
+    if as_json:
+        return result
+    if quiet:
+        return result
+
+    print("$ side-eye --dir %s   (depth %d%s)"
+          % (blue(root), depth, "" if all_dirs else ", dot-directories skipped"))
+    print()
+    if not groups:
+        print("  Nothing surfaced.")
+    for sc, members, why, advice in groups:
+        print("  %3d  %s" % (sc, blue(members[0])))
+        for w in why:
+            alert = is_alert(w)
+            for k, seg in enumerate(_wrap(w, 66)):
+                prefix = "         . " if k == 0 else "           "
+                print(prefix + (red(seg) if alert else seg))
+        for extra in members[1:4]:
+            print("           same reasons: %s" % blue(extra))
+        if len(members) > 4:
+            print("           ... and %d more with these very same reasons" % (len(members) - 4))
+        # the action half: at most two lines here, the rest in the full report
+        for k, a in enumerate(advice[:2]):
+            for j, seg in enumerate(_wrap(a, 64)):
+                print(("           > " if j == 0 else "             ") + seg)
+        if len(advice) > 2:
+            print("           (+%d more in the full report on any of these)" % (len(advice) - 2))
+    if result["not_shown"]:
+        print("  ... and %d more (raise --top)" % result["not_shown"])
+    print()
+    tail = "%d files checked in %.1fs . %d surfaced . %d dot-directories not inspected" % (
+        seen, time.time() - t0, len(cands), skipped_dot)
+    if unreadable:
+        tail += " . %d directories unreadable" % unreadable
+    if capped:
+        tail += " . package check limited to the top %d" % PKG_CAP
+    print("  " + tail)
+    print("  Full report on any line above:  side-eye <path>")
+    print("  Same result, machine-readable:  side-eye --dir <folder> --json")
+    print()
+    for seg in _wrap(NOT_SAFE_DIR):
+        print("      " + seg)
+    return result
+
+
+def main(argv):
+    set_color(_auto_color())
+    args = argv[1:]
+    if not args or args[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 2
+    depth, top, all_dirs, as_json, quiet = 2, 15, False, False, False
+    expect = None
+    todo = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("--depth", "--top", "--dir", "--expect"):
+            if i + 1 >= len(args) or args[i + 1].startswith("--"):
+                print("%s needs a value" % a)
+                return 2
+            val = args[i + 1]
+            if a == "--dir":
+                todo.append(("dir", val))
+            elif a == "--expect":
+                algo, hexval = parse_expect(val)
+                if not algo:
+                    print("--expect wants a sha256 (64 hex characters), a sha1 (40) or an md5 "
+                          "(32); this was not one: %r" % val)
+                    return 2
+                expect = (algo, hexval)
+            else:
+                try:
+                    n = int(val)
+                except ValueError:
+                    print("%s wants a number, got %r" % (a, val))
+                    return 2
+                if a == "--depth":
+                    depth = n
+                else:
+                    top = n
+            i += 2
+            continue
+        if a == "--all-dirs":
+            all_dirs = True
+            i += 1
+            continue
+        if a == "--json":
+            as_json = True
+            i += 1
+            continue
+        if a == "--quiet":
+            quiet = True
+            i += 1
+            continue
+        if a == "--no-color":
+            set_color(False)
+            i += 1
+            continue
+        if a == "--color":
+            set_color(True)
+            i += 1
+            continue
+        todo.append(("auto", a))
+        i += 1
+
+    if not todo:
+        print(__doc__.strip())
+        return 2
+
+    if as_json:
+        set_color(False)  # a machine reader gets no escape codes
+
+    results, flagged, mismatch, bad_usage, first = [], False, False, False, True
+    for kind, path in todo:
+        p = os.path.expanduser(path)
+
+        if kind == "dir" or os.path.isdir(p):
+            if not os.path.isdir(p):
+                results.append({"mode": "error", "path": path,
+                                "error": "not a directory"})
+                bad_usage = True
+                if as_json:
+                    continue
+                if quiet:
+                    continue
+                if not first:
+                    print()
+                first = False
+                print("$ side-eye --dir %s" % path)
+                print()
+                print("  Not a directory.")
+                continue
+            res = triage(p, depth, top, all_dirs, as_json=as_json, quiet=quiet)
+            if as_json:
+                results.append(res)
+            # the exit status mirrors the red: a folder is flagged when something in
+            # it is the kind of finding that would print in colour
+            if any(is_alert(r) for entry in res["entries"] for r in entry["reasons"]):
+                flagged = True
+            continue
+
+        lines, rows, flags, closing = inspect(path, expect)
+        advice = next_steps(file_evidence(p, rows))
+        if any(r["alert"] for r in rows):
+            flagged = True
+        if any(r["label"] == "verify" and str(r["value"]).startswith("MISMATCH")
+               for r in rows):
+            mismatch = True
+        if as_json:
+            results.append({"mode": "file", "path": path, "rows": rows,
+                            "reading": flags, "advice": advice,
+                            "closing": closing})
+            continue
+        if quiet:
+            continue
+
+        if not first:
+            print()
+        first = False
+        print("$ side-eye %s" % path)
+        print()
+        for ln in lines:
+            print(ln)
+        print()
+        print("  READING")
+        for fl in flags:
+            for seg in _wrap(fl):
+                print("      " + seg)
+        print()
+        # the action half: what follows from the findings above, and nothing else
+        print("  WHAT NOW")
+        if advice:
+            for a in advice:
+                for seg in _wrap(a):
+                    print("      " + seg)
+        else:
+            print("      Nothing inspected here calls for a next step.")
+        print()
+        for seg in _wrap(closing):
+            print("      " + seg)
+
+    if as_json:
+        print(json.dumps({"tool": "side-eye", "version": VERSION,
+                          "results": results,
+                          "flagged": flagged, "hash_mismatch": mismatch,
+                          "closing": NOT_SAFE}, indent=2))
+
+    if bad_usage:
+        return 2
+    if mismatch:
+        return 3
+    return 1 if flagged else 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv))
+    except BrokenPipeError:
+        # the reader (head, less) went away early - not worth a traceback
+        try:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        except OSError:
+            pass
+        os._exit(0)
+    except KeyboardInterrupt:
+        os._exit(130)
