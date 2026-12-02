@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""side-eye - a file risk inspector (v0.5)
+"""side-eye - a file risk inspector (v0.6)
 
 Before you open, run, move or delete a file: what is it really, where did it come
 from, and would that action set in motion something you did not intend?
@@ -11,6 +11,8 @@ It never acts on the file: read-only, no execution, no sudo, no network.
     side-eye --dir <folder>               triage a folder: rank what deserves a look
         --depth N                         how deep to walk (default 2)
         --top N                           how many lines to print (default 15)
+        --floor N                         lowest score worth listing (default 10;
+                                          lower it to see what is usually quiet)
         --all-dirs                        include dot-directories (default: skipped)
         --expect <hash>                   compare against a hash you supply
                                           (sha256, or sha1/md5 by their length)
@@ -442,7 +444,7 @@ def _wrap(text, width=76):
 NOT_SAFE = "Nothing here can tell you it is safe - only what is observable about it."
 NOT_SAFE_DIR = ("Nothing here can tell you any of these is safe - only what is observable "
                 "about them, and only what was checked.")
-VERSION = "0.5"
+VERSION = "0.6"
 
 # A finding says what was observed. This table says what follows from it - the
 # action half of the tool, and the only place advice is allowed to come from.
@@ -849,7 +851,7 @@ def file_evidence(path, rows):
     return reasons
 
 
-def triage(root, depth=2, top=15, all_dirs=False, as_json=False, quiet=False):
+def triage(root, depth=2, top=15, all_dirs=False, as_json=False, quiet=False, floor=FLOOR):
     t0 = time.time()
     seen = skipped_dot = unreadable = 0
     cands = []
@@ -876,7 +878,7 @@ def triage(root, depth=2, top=15, all_dirs=False, as_json=False, quiet=False):
                 sc, why = score_candidate(p)
             except Exception:
                 continue
-            if sc >= FLOOR:
+            if sc >= floor:
                 try:
                     mt = os.lstat(p).st_mtime
                 except OSError:
@@ -892,7 +894,7 @@ def triage(root, depth=2, top=15, all_dirs=False, as_json=False, quiet=False):
     capped = False
     checked = 0
     for idx, (sc, mt, p, why) in enumerate(cands):
-        if sc < FLOOR:
+        if sc < floor:
             break
         if checked >= PKG_CAP:
             capped = True
@@ -944,7 +946,7 @@ def triage(root, depth=2, top=15, all_dirs=False, as_json=False, quiet=False):
 
     result = {
         "tool": "side-eye", "version": VERSION, "mode": "dir",
-        "dir": root, "depth": depth, "all_dirs": all_dirs,
+        "dir": root, "depth": depth, "all_dirs": all_dirs, "floor": floor,
         "checked": seen, "surfaced": len(cands), "not_shown": len(cands) - printed,
         "dot_directories_not_inspected": skipped_dot,
         "directories_unreadable": unreadable,
@@ -990,6 +992,8 @@ def triage(root, depth=2, top=15, all_dirs=False, as_json=False, quiet=False):
         tail += " . %d directories unreadable" % unreadable
     if capped:
         tail += " . package check limited to the top %d" % PKG_CAP
+    if floor != FLOOR:
+        tail += " . floor lowered to %d (default %d) - weak signals now print" % (floor, FLOOR)
     print("  " + tail)
     print("  Full report on any line above:  side-eye <path>")
     print("  Same result, machine-readable:  side-eye --dir <folder> --json")
@@ -1006,12 +1010,13 @@ def main(argv):
         print(__doc__.strip())
         return 2
     depth, top, all_dirs, as_json, quiet = 2, 15, False, False, False
+    floor = FLOOR
     expect = None
     todo = []
     i = 0
     while i < len(args):
         a = args[i]
-        if a in ("--depth", "--top", "--dir", "--expect"):
+        if a in ("--depth", "--top", "--dir", "--expect", "--floor"):
             if i + 1 >= len(args) or args[i + 1].startswith("--"):
                 print("%s needs a value" % a)
                 return 2
@@ -1031,8 +1036,13 @@ def main(argv):
                 except ValueError:
                     print("%s wants a number, got %r" % (a, val))
                     return 2
+                if n < 0:
+                    print("%s cannot be negative: %r" % (a, val))
+                    return 2
                 if a == "--depth":
                     depth = n
+                elif a == "--floor":
+                    floor = n
                 else:
                     top = n
             i += 2
@@ -1087,7 +1097,7 @@ def main(argv):
                 print()
                 print("  Not a directory.")
                 continue
-            res = triage(p, depth, top, all_dirs, as_json=as_json, quiet=quiet)
+            res = triage(p, depth, top, all_dirs, as_json=as_json, quiet=quiet, floor=floor)
             if as_json:
                 results.append(res)
             # the exit status mirrors the red: a folder is flagged when something in
