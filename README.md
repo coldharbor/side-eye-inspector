@@ -1,4 +1,3 @@
-[README.md](https://github.com/user-attachments/files/35770820/README.md)
 # side-eye
 
 A read-only file risk inspector for Linux. Before you open, run, move or delete a
