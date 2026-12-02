@@ -162,6 +162,8 @@ different and much smaller claim than "this is harmless".
 Issues and corrections welcome, especially a finding that arrives with no advice
 line attached.
 
+Built in collaboration with Hermes Agent (Nous Research).
+
 ## Licence
 
 MIT. See LICENSE.
