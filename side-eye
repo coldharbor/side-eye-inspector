@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""side-eye - a file risk inspector (v0.6)
+"""side-eye - a file risk inspector (v0.7)
 
 Before you open, run, move or delete a file: what is it really, where did it come
 from, and would that action set in motion something you did not intend?
@@ -444,7 +444,7 @@ def _wrap(text, width=76):
 NOT_SAFE = "Nothing here can tell you it is safe - only what is observable about it."
 NOT_SAFE_DIR = ("Nothing here can tell you any of these is safe - only what is observable "
                 "about them, and only what was checked.")
-VERSION = "0.6"
+VERSION = "0.7"
 
 # A finding says what was observed. This table says what follows from it - the
 # action half of the tool, and the only place advice is allowed to come from.
@@ -944,6 +944,15 @@ def triage(root, depth=2, top=15, all_dirs=False, as_json=False, quiet=False, fl
         groups.append((sc, members, why, next_steps(why)))
         printed += len(members)
 
+    # A file that scored nothing has nothing to explain. Printed as an entry it
+    # becomes a heading with no reasons under it and a "same reasons" line that
+    # refers to nothing - which is exactly what a lowered floor exposed. They are
+    # reported as one count instead, and stay in `printed` so the arithmetic of
+    # "surfaced" still adds up.
+    quiet_files = [m for sc, members, why, _adv in groups if sc == 0 and not why
+                   for m in members]
+    shown = [g for g in groups if not (g[0] == 0 and not g[2])]
+
     result = {
         "tool": "side-eye", "version": VERSION, "mode": "dir",
         "dir": root, "depth": depth, "all_dirs": all_dirs, "floor": floor,
@@ -953,7 +962,8 @@ def triage(root, depth=2, top=15, all_dirs=False, as_json=False, quiet=False, fl
         "package_check_capped": capped, "package_cap": PKG_CAP,
         "seconds": round(time.time() - t0, 2),
         "entries": [{"score": sc, "paths": ms, "reasons": why, "advice": adv}
-                    for sc, ms, why, adv in groups],
+                    for sc, ms, why, adv in shown],
+        "quiet": {"count": len(quiet_files), "files": quiet_files},
         "closing": NOT_SAFE_DIR,
     }
     if as_json:
@@ -964,9 +974,9 @@ def triage(root, depth=2, top=15, all_dirs=False, as_json=False, quiet=False, fl
     print("$ side-eye --dir %s   (depth %d%s)"
           % (blue(root), depth, "" if all_dirs else ", dot-directories skipped"))
     print()
-    if not groups:
+    if not shown and not quiet_files:
         print("  Nothing surfaced.")
-    for sc, members, why, advice in groups:
+    for sc, members, why, advice in shown:
         print("  %3d  %s" % (sc, blue(members[0])))
         for w in why:
             alert = is_alert(w)
@@ -983,6 +993,15 @@ def triage(root, depth=2, top=15, all_dirs=False, as_json=False, quiet=False, fl
                 print(("           > " if j == 0 else "             ") + seg)
         if len(advice) > 2:
             print("           (+%d more in the full report on any of these)" % (len(advice) - 2))
+    if quiet_files:
+        names = ", ".join(os.path.basename(q) for q in quiet_files[:4])
+        more = "" if len(quiet_files) <= 4 else " and %d more" % (len(quiet_files) - 4)
+        noun = "file" if len(quiet_files) == 1 else "files"
+        line = ("%d %s scored 0 - nothing was found to say about %s: %s%s"
+                % (len(quiet_files), noun, "it" if len(quiet_files) == 1 else "them",
+                   names, more))
+        for seg in _wrap(line, 72):
+            print("  " + seg)
     if result["not_shown"]:
         print("  ... and %d more (raise --top)" % result["not_shown"])
     print()
