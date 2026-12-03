@@ -58,8 +58,7 @@ A path may be a file or a folder; a folder is triaged automatically.
 | `--dir <folder>` | explicit folder triage (a bare directory does this anyway) |
 | `--depth N` | how deep to walk (default 2) |
 | `--top N` | how many ranked lines to print (default 15) |
-| `--floor N` | lowest score worth listing (default 10). Lower it to 0 to see everything the walk found,
-      including the files that normally stay quiet. |
+| `--floor N` | lowest score worth listing (default 10). Lower it to 0 to see everything the walk found,including the files that normally stay quiet. |
 | `--all-dirs` | include dot-directories (default: skipped, and the count is disclosed) |
 | `--expect <hash>` | compare the file against a published checksum (sha256, or sha1/md5 by their length) |
 | `--json` | machine-readable output instead of text |
